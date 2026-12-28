@@ -19,6 +19,19 @@ const WHOOP_SCOPES = [
   "read:workout",
   "read:body_measurement",
 ].join(" ");
+// WHOOP's refresh grant requires scope=offline only. Sending the full read-scope
+// list is rejected as invalid_request. See:
+// https://developer.whoop.com/docs/developing/oauth/
+const WHOOP_REFRESH_SCOPE = "offline";
+const WHOOP_TOKEN_REFRESH_SKEW_MS = 120_000;
+const WHOOP_REFRESH_LOCK_KEY = "whoop_refresh_lock";
+// Cloudflare KV expirationTtl minimum is 60 seconds.
+const WHOOP_REFRESH_LOCK_TTL_SEC = 60;
+const WHOOP_REFRESH_RECENT_MS = 30_000;
+
+// Isolate-local coalescing for WHOOP's single-use rotating refresh tokens.
+// Concurrent tool calls in the same isolate share one in-flight refresh.
+let whoopRefreshInFlight = null;
 
 const SERVER_INFO = {
   name: "whoop-mcp",
@@ -157,6 +170,102 @@ async function exchangeWhoopCode(env, origin, code) {
   return record;
 }
 
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function parseWhoopTokens(raw) {
+  if (!raw) return null;
+  try {
+    return JSON.parse(raw);
+  } catch {
+    return null;
+  }
+}
+
+async function readWhoopTokens(env) {
+  // Prefer a short cache TTL so a just-rotated token pair is visible quickly.
+  return parseWhoopTokens(await env.WHOOP_KV.get("whoop_tokens", { cacheTtl: 30 }));
+}
+
+function whoopTokensNeedRefresh(tokens, forceRefresh = false) {
+  return (
+    forceRefresh ||
+    !tokens?.access_token ||
+    !tokens.expires_at ||
+    Date.now() >= Number(tokens.expires_at) - WHOOP_TOKEN_REFRESH_SKEW_MS
+  );
+}
+
+function whoopAccessTokenStillValid(tokens) {
+  return Boolean(
+    tokens?.access_token &&
+      tokens.expires_at &&
+      Date.now() < Number(tokens.expires_at) - 5_000
+  );
+}
+
+function whoopTokensWereRotated(previous, latest) {
+  if (!latest?.access_token) return false;
+  if (
+    previous?.refresh_token &&
+    latest.refresh_token &&
+    latest.refresh_token !== previous.refresh_token
+  ) {
+    return true;
+  }
+  if (previous?.access_token && latest.access_token !== previous.access_token) {
+    return true;
+  }
+  if (previous?.updated_at && latest.updated_at && latest.updated_at !== previous.updated_at) {
+    return true;
+  }
+  return false;
+}
+
+function whoopTokensRecentlyUpdated(tokens) {
+  if (!tokens?.updated_at) return false;
+  const updatedAt = Date.parse(tokens.updated_at);
+  return Number.isFinite(updatedAt) && Date.now() - updatedAt < WHOOP_REFRESH_RECENT_MS;
+}
+
+async function recoverRotatedWhoopTokens(env, previous) {
+  // KV is eventually consistent, so poll briefly if another isolate just wrote
+  // a rotated token pair after our refresh failed.
+  for (const delayMs of [0, 150, 400, 800, 1200]) {
+    if (delayMs) await sleep(delayMs);
+    const latest = await readWhoopTokens(env);
+    if (whoopTokensWereRotated(previous, latest) && whoopAccessTokenStillValid(latest)) {
+      return latest;
+    }
+  }
+  return null;
+}
+
+async function acquireWhoopRefreshLock(env) {
+  const lockId = randomToken(12);
+  const current = await env.WHOOP_KV.get(WHOOP_REFRESH_LOCK_KEY, { cacheTtl: 30 });
+  if (current) {
+    return { acquired: false, lockId: current };
+  }
+  await env.WHOOP_KV.put(WHOOP_REFRESH_LOCK_KEY, lockId, {
+    expirationTtl: WHOOP_REFRESH_LOCK_TTL_SEC,
+  });
+  const confirmed = await env.WHOOP_KV.get(WHOOP_REFRESH_LOCK_KEY, { cacheTtl: 30 });
+  return { acquired: !confirmed || confirmed === lockId, lockId };
+}
+
+async function releaseWhoopRefreshLock(env, lockId) {
+  try {
+    const current = await env.WHOOP_KV.get(WHOOP_REFRESH_LOCK_KEY, { cacheTtl: 30 });
+    if (!current || current === lockId) {
+      await env.WHOOP_KV.delete(WHOOP_REFRESH_LOCK_KEY);
+    }
+  } catch {
+    // Lock expires via TTL if delete fails.
+  }
+}
+
 async function refreshWhoopTokens(env, existing) {
   if (!existing?.refresh_token) {
     throw new Error("No WHOOP refresh token stored. Re-authorize via /auth or reconnect the MCP client.");
@@ -170,7 +279,7 @@ async function refreshWhoopTokens(env, existing) {
     refresh_token: existing.refresh_token,
     client_id: env.WHOOP_CLIENT_ID,
     client_secret: env.WHOOP_CLIENT_SECRET,
-    scope: WHOOP_SCOPES,
+    scope: WHOOP_REFRESH_SCOPE,
   });
 
   const resp = await fetch(WHOOP_TOKEN_URL, {
@@ -206,19 +315,106 @@ async function refreshWhoopTokens(env, existing) {
   return updated;
 }
 
-async function getValidWhoopAccessToken(env, forceRefresh = false) {
-  const raw = await env.WHOOP_KV.get("whoop_tokens");
-  if (!raw) {
+async function refreshWhoopTokensSerialized(env, forceRefresh) {
+  let tokens = await readWhoopTokens(env);
+  if (!tokens) {
     throw new Error("WHOOP is not authorized yet. Complete OAuth sign-in via your MCP client or /auth.");
   }
-  let tokens = JSON.parse(raw);
-  const needsRefresh =
-    forceRefresh || !tokens.expires_at || Date.now() >= Number(tokens.expires_at) - 120_000;
 
-  if (needsRefresh) {
-    tokens = await refreshWhoopTokens(env, tokens);
+  if (!forceRefresh && !whoopTokensNeedRefresh(tokens, false)) {
+    return tokens;
   }
-  return tokens.access_token;
+
+  // A 401 can mean another isolate already rotated tokens. Prefer the KV pair
+  // when it is newer than the one that just failed.
+  if (forceRefresh && whoopTokensRecentlyUpdated(tokens) && whoopAccessTokenStillValid(tokens)) {
+    return tokens;
+  }
+
+  const lock = await acquireWhoopRefreshLock(env);
+  if (!lock.acquired) {
+    const waited = await recoverRotatedWhoopTokens(env, tokens);
+    if (waited) return waited;
+    tokens = (await readWhoopTokens(env)) || tokens;
+    if (!whoopTokensNeedRefresh(tokens, forceRefresh) && whoopAccessTokenStillValid(tokens)) {
+      return tokens;
+    }
+  }
+
+  try {
+    const latest = await readWhoopTokens(env);
+    if (latest) {
+      if (!forceRefresh && !whoopTokensNeedRefresh(latest, false)) {
+        return latest;
+      }
+      if (
+        forceRefresh &&
+        whoopTokensWereRotated(tokens, latest) &&
+        whoopAccessTokenStillValid(latest)
+      ) {
+        return latest;
+      }
+      tokens = latest;
+    }
+
+    try {
+      return await refreshWhoopTokens(env, tokens);
+    } catch (err) {
+      const recovered = await recoverRotatedWhoopTokens(env, tokens);
+      if (recovered) return recovered;
+      throw err;
+    }
+  } finally {
+    if (lock.acquired) {
+      await releaseWhoopRefreshLock(env, lock.lockId);
+    }
+  }
+}
+
+function followSharedWhoopRefresh(shared) {
+  // Waiters must resume in their own request context. Wrapping the isolate-
+  // shared promise avoids Workers "I/O on behalf of a different request" errors.
+  if (typeof Promise.withResolvers === "function") {
+    const { promise, resolve, reject } = Promise.withResolvers();
+    shared.then(resolve, reject);
+    return promise;
+  }
+  return new Promise((resolve, reject) => {
+    shared.then(resolve, reject);
+  });
+}
+
+function coalesceWhoopTokenRefresh(env, forceRefresh) {
+  if (whoopRefreshInFlight) {
+    return followSharedWhoopRefresh(whoopRefreshInFlight);
+  }
+  const refreshPromise = refreshWhoopTokensSerialized(env, forceRefresh).finally(() => {
+    if (whoopRefreshInFlight === refreshPromise) {
+      whoopRefreshInFlight = null;
+    }
+  });
+  whoopRefreshInFlight = refreshPromise;
+  return refreshPromise;
+}
+
+async function getValidWhoopAccessToken(env, forceRefresh = false) {
+  const tokens = await readWhoopTokens(env);
+  if (!tokens) {
+    throw new Error("WHOOP is not authorized yet. Complete OAuth sign-in via your MCP client or /auth.");
+  }
+
+  if (!whoopTokensNeedRefresh(tokens, forceRefresh)) {
+    return tokens.access_token;
+  }
+
+  try {
+    const refreshed = await coalesceWhoopTokenRefresh(env, forceRefresh);
+    return refreshed.access_token;
+  } catch (err) {
+    const recovered = await recoverRotatedWhoopTokens(env, tokens);
+    if (recovered) return recovered.access_token;
+    throw err;
+  }
 }
 
 async function whoopGet(env, path, params = {}) {
