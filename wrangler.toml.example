@@ -1,0 +1,14 @@
+name = "whoop-mcp"
+main = "src/index.js"
+compatibility_date = "2025-12-01"
+workers_dev = true
+
+[[kv_namespaces]]
+binding = "WHOOP_KV"
+id = "<YOUR_CLOUDFLARE_KV_NAMESPACE_ID>"
+
+# Configure these as Cloudflare Worker Secrets (never commit values):
+#   npx wrangler secret put WHOOP_CLIENT_ID
+#   npx wrangler secret put WHOOP_CLIENT_SECRET
+# Optional static bearer token for scripts/clients that don't use OAuth 2.1:
+#   npx wrangler secret put MCP_BEARER_TOKEN
